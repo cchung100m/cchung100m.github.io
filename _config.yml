@@ -51,7 +51,7 @@ staticman:
   format                 : "yml"
   moderation             : true
   path                   : # "/_data/comments/{options.slug}" (default)
-  requiredFields         : # ['name', 'email', 'message']
+  requiredFields         : ['name', 'email', 'message']
   transforms:
     email                : md5 # "md5"
   generatedFields:
@@ -109,17 +109,17 @@ analytics:
 # Site Author
 author:
   name             : "Neo Chien"
-  avatar           : "/assets/images/bio-photo.jpg
+  avatar           : "/assets/images/bio-photo.jpg"
   bio              : "Individual contributor of Apache TVM"
-  location         : "Taiwan"
-  email            :
+  location         : "TAIWAN"
+  email            : "seattletears@email.com"
   links:
     - label: "Email"
       icon: "fas fa-fw fa-envelope-square"
-       url: mailto:seattletears@email.com
+      url: mailto:seattletears@gmail.com
     - label: "Website"
       icon: "fas fa-fw fa-link"
-       url: "https://cchung100m.github.io/"
+      url: "https://cchung100m.github.io/"
     - label: "Twitter"
       icon: "fab fa-fw fa-twitter-square"
       # url: "https://twitter.com/"
@@ -128,13 +128,13 @@ author:
       # url: "https://facebook.com/"
     - label: "GitHub"
       icon: "fab fa-fw fa-github"
-       url: "https://github.com/cchung100m"
+      url: "https://github.com/cchung100m"
     - label: "Instagram"
       icon: "fab fa-fw fa-instagram"
       # url: "https://instagram.com/"
     - label: "LinkedIn"
       icon: "fab fa-fw fa-linkedin"
-       url: "https://www.linkedin.com/in/neo-chien/"
+      url: "https://www.linkedin.com/in/neo-chien/"
 
 # Site Footer
 footer:
