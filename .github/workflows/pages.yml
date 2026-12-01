@@ -23,7 +23,7 @@ jobs:
         with:
           node-version: '20'
       - name: Build post list
-        run: node scripts/build-mjs
+        run: node scripts/build.mjs
       - name: Build search index
         run: npx --yes pagefind --site dist
       - uses: actions/configure-pages@v5
