@@ -1,20 +1,20 @@
 <!doctype html>
 <html lang="zh-Hant">
 <head>
-<meta charset="utf-8">
+<meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="description" content="從 TVM Relax ONNX frontend 的原始碼出發，整理新增一個 ONNX operator 需要經過的分派機制、實作、註冊與測試步驟。">
-<title>在 TVM Relax ONNX frontend 新增 Operator</title>
+<meta name="description" content="從 TVM Relax ONNX frontend 的原始碼出發，整理新增一個 ONNX Operator 需要經過的分派機制、實作、註冊與測試步驟。">
+<title>在 TVM Relax ONNX Frontend 新增 Operator</title>
 <style>
 :root{
-  color-scheme: light dark;
+  color-scheme:light dark;
   --bg:#ffffff;--fg:#1f2328;--muted:#59636e;--border:#d1d9e0;
   --code-bg:#f6f8fa;
   --note-bg:#ddf4ff;--note-bd:#54aeff;
   --warn-bg:#fff8c5;--warn-bd:#d4a72c;
   --tip-bg:#f3ebff;--tip-bd:#a475f9;
 }
-@media (prefers-color-scheme: dark){
+@media (prefers-color-scheme:dark){
   :root{
     --bg:#0d1117;--fg:#e6edf3;--muted:#9198a1;--border:#3d444d;
     --code-bg:#151b23;
@@ -56,11 +56,11 @@ footer{margin-top:3rem;padding-top:1.25rem;border-top:1px solid var(--border);co
 <article>
 <header>
   <h1>在 TVM Relax ONNX Frontend 新增 Operator</h1>
-  <p class="meta"><time datetime="2026-12-03">December 3, 2026</time> ・ 8 min read ・ TVM / Relax / ONNX</p>
+  <p class="meta"><time datetime="2026-12-01">December 1, 2026</time> · 8 min read · TVM / Relax / ONNX</p>
 </header>
 
 <p>用 TVM 匯入 ONNX 模型時，常會遇到 <code>The following operators are not supported for frontend ONNX</code>，表示模型用到的 operator 沒有登記在 frontend 的轉換表中。補上它看起來只是寫一個轉換函式，實際上還牽涉到版本選擇、常數處理、註冊機制與測試方式。</p>
-<p>本文的前提是：要支援的 ONNX op 可以由 Relax 現有的 op 組合而成。原則上，converter 主要負責把 ONNX 的語意翻譯成這組 op，多數時候並不需要修改 Relax 本身。例如 <code>MaxUnpool</code> 就是用 <code>zeros</code>、<code>scatter_elements</code> 與 <code>reshape</code> 組成。若現有的 op 無法表達，則要先在 Relax 端新增 op（例如 <code>affine_grid</code>、<code>batch_flatten</code> 的新增，都包含 Python 包裝、<code>src/relax/op/</code> 下的 C++ 實作與 legalize），這部分不在本文範圍內。</p>
+<p>本文的前提是：要支援的 ONNX op 可以由 Relax 現有的 op 組合而成。原則上，converter 主要負責把 ONNX 的語意翻譯成這組 op，多數時候並不需要修改 Relax 本身，例如 <code>MaxUnpool</code> 就是用 <code>zeros</code>、<code>scatter_elements</code> 與 <code>reshape</code> 組成。若現有的 op 無法表達，則要先在 Relax 端新增 op（例如 <code>affine_grid</code>、<code>batch_flatten</code> 的新增，都包含 Python 包裝、<code>src/relax/op/</code> 下的 C++ 實作與 legalize），這部分不在本文範圍內。</p>
 <p>在這個前提下，本文從 <code>python/tvm/relax/frontend/onnx/onnx_frontend.py</code> 的原始碼出發，先看一個節點如何被分派到轉換函式，再整理新增 operator 的步驟。文中以函式與變數名稱指稱程式碼位置，方便在不同版本中搜尋。</p>
 
 <h2 id="dispatch">節點如何被分派</h2>
@@ -124,7 +124,7 @@ footer{margin-top:3rem;padding-top:1.25rem;border-top:1px solid var(--border);co
     <tr><td><code>True</code>（測試常用，也是正式支援的模式）</td><td><code>relax.Var</code>，登記在 <code>_params</code></td><td>把 Var 轉回 <code>relax.const</code></td></tr>
   </tbody>
 </table></div>
-<p>設成 <code>keep_params_in_input=True</code> 時，權重會保留為函式的輸入變數，數值則放在函式的 <code>params</code> 屬性，之後可以用 <code>detach_params</code> 分離出來。因此 converter 拿到的 initializer 可能是常數。也可能是變數，兩種情況都要能處理。</p>
+<p>設成 <code>keep_params_in_input=True</code> 時，權重會保留為函式的輸入變數，數值則放在函式的 <code>params</code> 屬性，之後可以用 <code>detach_params</code> 分離出來。因此 converter 拿到的 initializer 可能是常數，也可能是變數，兩種情況都要能處理。</p>
 <p>如果需要靜態值，但經過 <code>get_constant</code> 後仍然不是常數，就明確 <code>raise ValueError</code>。</p>
 
 <p><strong>多輸出與其他情況：</strong></p>
@@ -151,7 +151,7 @@ footer{margin-top:3rem;padding-top:1.25rem;border-top:1px solid var(--border);co
 <h3>Step 4：補測試</h3>
 <p>測試放在 <code>tests/python/relax/test_frontend_onnx.py</code>，依目的分成兩類。</p>
 
-<p><strong>數值正確性：</strong>簡單的 op 用 <code>verify_unary</code> 或 <code>verify_binary</code>；複雜的 op 手寫 graph 再呼叫 <code>check_correctness</code>。它用 onnxruntime 當參考實作，會先跑 <code>DecomposeOpsForInference</code> 與 <code>LegalizeOps</code>，再用 llvm 編譯執行；傳入 <code>check_dtypes=True</cdoe> 會額外比對 dtype。</p>
+<p><strong>數值正確性：</strong>簡單的 op 用 <code>verify_unary</code> 或 <code>verify_binary</code>；複雜的 op 手寫 graph 再呼叫 <code>check_correctness</code>。它用 onnxruntime 當參考實作，會先跑 <code>DecomposeOpsForInference</code> 與 <code>LegalizeOps</code>，再用 llvm 編譯執行；傳入 <code>check_dtypes=True</code> 會額外比對 dtype。</p>
 
 <p><strong>IR 結構：</strong>直接呼叫 <code>from_onnx(model, keep_params_in_input=True)</code>，再與期望的 IR 比對。期望 IR 用 <code>@I.ir_module</code> 與 <code>@R.function</code> 撰寫，可參考 <code>test_maxunpool</code>：</p>
 <pre><code>tvm_model = from_onnx(model, keep_params_in_input=True)
@@ -183,12 +183,12 @@ assert_structural_equal(tvm_model, Expected)</code></pre>
     <tr><td>3</td><td>在 <code>_get_convert_map()</code> 加 <code>"X": X</code></td><td><code>_get_convert_map</code> 內</td></tr>
     <tr><td>4</td><td>需要 ShapeExpr 或單一 tuple 輸出時改清單；<code>If</code> 分支內使用要另外確認</td><td><code>_construct_nodes</code> 的兩個清單、<code>_convert_subgraph</code></td></tr>
     <tr><td>5</td><td>補數值測試或結構測試</td><td><code>tests/python/relax/test_frontend_onnx.py</code></td></tr>
-    <tr><td>6</td><td>跑 <code>pytest -k &lt;op&gt;</code> 與 pre-commit</td><td>-</td></tr>
+    <tr><td>6</td><td>跑 <code>pytest -k &lt;op&gt;</code> 與 pre-commit</td><td>－</td></tr>
   </tbody>
 </table></div>
 
 <h2 id="conclusion">結語</h2>
-<aside class="tip">整個流程看起來是「寫 class、加註冊」兩件事，但真正容易出錯的是三個周邊細節：版本選擇不分 domain，一律用同一個 <code>ai.onnx</code> opset；initializer 可能是常數、也可能是變數，取靜態值要用 <code>get_constant</code>；<code>If</code> 分支內的節點走另一條分派路徑，新 op 若會用在分支內，要另外確認行為一致。把這幾點先想清楚，再照著清單做，大部分的 operator 都能一次到位。</aside>
+<aside class="tip">整個流程看起來是「寫 class、加註冊」兩件事，但真正容易出錯的是三個周邊細節：版本選擇不分 domain，一律用同一個 <code>ai.onnx</code> opset；initializer 可能是常數，也可能是變數，取靜態值要用 <code>get_constant</code>；<code>If</code> 分支內的節點走另一條分派路徑，新 op 若會用在分支內，要另外確認行為一致。把這幾點先想清楚，再照著清單做，大部分的 operator 都能一次到位。</aside>
 
 <footer>本文由作者撰寫初稿，並經 AI 輔助進行文字潤飾與技術內容查核。</footer>
 </article>
