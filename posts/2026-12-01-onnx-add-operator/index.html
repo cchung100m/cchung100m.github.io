@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="從 TVM Relax ONNX frontend 的原始碼出發，整理新增一個 ONNX operator 需要經過的分派機制、實作、註冊與測試步驟。">
+<title>在 TVM Relax ONNX frontend 新增 Operator</title>
+<style>
+:root{
+  color-scheme: light dark;
+  --bg:#ffffff;--fg:#1f2328;--muted:#59636e;--border:#d1d9e0;
+  --code-bg:#f6f8fa;
+  --note-bg:#ddf4ff;--note-bd:#54aeff;
+  --warn-bg:#fff8c5;--warn-bd:#d4a72c;
+  --tip-bg:#f3ebff;--tip-bd:#a475f9;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --bg:#0d1117;--fg:#e6edf3;--muted:#9198a1;--border:#3d444d;
+    --code-bg:#151b23;
+    --note-bg:#10243a;--note-bd:#388bfd;
+    --warn-bg:#2a2210;--warn-bd:#bb8009;
+    --tip-bg:#241a3a;--tip-bd:#ab7df8;
+  }
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);
+  font:17px/1.75 system-ui,-apple-system,"Segoe UI","Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif}
+main{max-width:46rem;margin:0 auto;padding:2rem 16px 4rem}
+h1{font-size:2rem;line-height:1.3;margin:0 0 .5rem}
+h2{font-size:1.5rem;margin:2.5rem 0 1rem;padding-bottom:.4rem;border-bottom:1px solid var(--border)}
+h3{font-size:1.2rem;margin:2rem 0 .75rem}
+p,ul,pre,.note,.warn,.tip{margin:0 0 1.25rem}
+ul{padding-left:1.5rem}
+li{margin-bottom:.35rem}
+.meta{color:var(--muted);font-size:.9rem;margin:0}
+header{margin-bottom:2rem;padding-bottom:1.5rem;border-bottom:1px solid var(--border)}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.87em;
+  background:var(--code-bg);padding:.12em .35em;border-radius:4px;overflow-wrap:anywhere}
+pre{background:var(--code-bg);border:1px solid var(--border);border-radius:8px;padding:1rem;overflow-x:auto;line-height:1.6}
+pre code{background:none;padding:0;font-size:.85rem;overflow-wrap:normal}
+.table-wrap{overflow-x:auto;margin:0 0 1.25rem}
+table{width:100%;border-collapse:collapse;font-size:.92rem}
+th,td{border:1px solid var(--border);padding:.5rem .75rem;text-align:left;vertical-align:top}
+th{background:var(--code-bg)}
+.note,.warn,.tip{padding:.9rem 1.1rem;border-left:4px solid;border-radius:0 6px 6px 0}
+.note{background:var(--note-bg);border-color:var(--note-bd)}
+.warn{background:var(--warn-bg);border-color:var(--warn-bd)}
+.tip{background:var(--tip-bg);border-color:var(--tip-bd)}
+footer{margin-top:3rem;padding-top:1.25rem;border-top:1px solid var(--border);color:var(--muted);font-size:.88rem}
+@media (max-width:600px){body{font-size:16px}h1{font-size:1.6rem}}
+</style>
+</head>
+<body>
+<main>
+<article>
+<header>
+  <h1>在 TVM Relax ONNX Frontend 新增 Operator</h1>
+  <p class="meta"><time datetime="2026-12-03">December 3, 2026</time> ・ 8 min read ・ TVM / Relax / ONNX</p>
+</header>
+
+<p>用 TVM 匯入 ONNX 模型時，常會遇到 <code>The following operators are not supported for frontend ONNX</code>，表示模型用到的 operator 沒有登記在 frontend 的轉換表中。補上它看起來只是寫一個轉換函式，實際上還牽涉到版本選擇、常數處理、註冊機制與測試方式。</p>
+<p>本文的前提是：要支援的 ONNX op 可以由 Relax 現有的 op 組合而成。原則上，converter 主要負責把 ONNX 的語意翻譯成這組 op，多數時候並不需要修改 Relax 本身。例如 <code>MaxUnpool</code> 就是用 <code>zeros</code>、<code>scatter_elements</code> 與 <code>reshape</code> 組成。若現有的 op 無法表達，則要先在 Relax 端新增 op（例如 <code>affine_grid</code>、<code>batch_flatten</code> 的新增，都包含 Python 包裝、<code>src/relax/op/</code> 下的 C++ 實作與 legalize），這部分不在本文範圍內。</p>
+<p>在這個前提下，本文從 <code>python/tvm/relax/frontend/onnx/onnx_frontend.py</code> 的原始碼出發，先看一個節點如何被分派到轉換函式，再整理新增 operator 的步驟。文中以函式與變數名稱指稱程式碼位置，方便在不同版本中搜尋。</p>
+
+<h2 id="dispatch">節點如何被分派</h2>
+<p>ONNX 模型（<code>ModelProto</code>）包含一張計算圖（<code>GraphProto</code>，即 <code>model.graph</code>），圖中的每個節點（<code>NodeProto</code>）代表某個 operator 的一次呼叫，記錄了 <code>op_type</code>、輸入與輸出的名稱，以及屬性。同一種 operator 可以在圖裡出現很多次，每次都是各自獨立的節點；而「新增 operator」指的是為某個 <code>op_type</code> 新增轉換方式，不是針對個別節點。圖的輸入與 initializer 不是節點，節點只是用名稱引用它們。</p>
+<p>節點還帶有 <code>domain</code> 欄位，表示 operator 所屬的命名空間（operator set），模型的 <code>opset_import</code> 會為每個 domain 各自宣告版本。空字串或 <code>ai.onnx</code> 是標準 operator 的預設 domain；標準以外的稱為擴充 domain，例如 onnxruntime 的 <code>com.microsoft</code>（<code>BiasGelu</code>、<code>FastGelu</code> 等）。</p>
+<p>先看一個 ONNX 節點從進來到變成 Relax 表達式的路徑：</p>
+
+<pre><code>ONNX ModelProto
+  └─ from_onnx (公開函式)
+       ├─ 檢查 ir_version（過舊會報錯）、onnx.checker（失敗只警告）
+       ├─ 決定 opset：只讀 ai.onnx / 空字串 domain 的版本
+       │              呼叫端傳入的 opset= 會覆蓋它
+       └─ ONNXGraphImporter.from_onnx
+            ├─ _parse_graph_initializers → _parse_graph_input
+            ├─ _check_for_unsupported_ops   (查 _get_convert_map())
+            └─ _construct_nodes
+                 ├─ _parse_attr → attr dict
+                 ├─ 組 inputs = onnx_input([...])   (越界或空字串輸入為 None)
+                 ├─ 特例：If、ShapeExpr 輸入檢查、Tuple 輸出展開
+                 └─ _convert_operator
+                      convert_map[op_type].get_converter(self.opset)
+                      → _impl_vX(bb, inputs, attr, [self._nodes, self._params])
+                      → bb.normalize(sym)   (結果為 relax.Expr 時)</code></pre>
+
+<p>有兩個細節值得先記住：</p>
+<ul>
+  <li>沒註冊的 op 會導致轉換失敗，但時機取決於它的位置：頂層節點會在轉換開始前由 <code>_check_for_unsupported_ops</code> 一次列出所有缺少的 op；<code>If</code> 分支內的節點不在這個預檢範圍，要到轉換進行到該分支時，才由 <code>_convert_operator</code> 拋出 <code>NotImplementedError: Operator X not implemented.</code>。</li>
+  <li>convert map 只用 <code>op_type</code> 當 key，不分 domain；<code>get_converter</code> 也只收一個 <code>self.opset</code>。這會影響到後面提到的擴充 domain 的 op。</li>
+</ul>
+
+<h2 id="steps">新增 Operator 的步驟</h2>
+
+<h3>Step 1：繼承 OnnxOpConverter，實作 _impl_v&lt;N&gt;</h3>
+<p>先確認 Relax 現有的 op 能拼出需要的行為，再開始寫 converter。</p>
+<p>每個 converter 是一個繼承 <code>OnnxOpConverter</code> 的 class，對應一個 ONNX op。以下是基本模板：</p>
+
+<pre><code>class MyOp(OnnxOpConverter):
+    """Converts an onnx MyOp node into an equivalent Relax expression."""
+
+    @classmethod
+    def _impl_v13(cls, bb, inputs, attr, params):
+        x = inputs[0]
+        opt = inputs[1]                  # 可選輸入未提供時為 None
+        axis = attr.get("axis", 1)       # 用 ONNX spec 的預設值
+        return relax.op.xxx(x, axis=axis)</code></pre>
+
+<p>寫的時候要注意以下幾點：</p>
+
+<p><strong>簽名固定：</strong>函式簽名是 <code>(cls, bb, inputs, attr, params)</code>。<code>bb</code> 是 BlockBuilder，未經處理的 Relax 呼叫沒有型別資訊（例如 <code>relax.op.reshape(...)</code> 的結果，其 <code>.ty</code> 是 <code>T.Missing()</code>），之後若要讀 <code>.ty.shape</code>，需要先用 <code>bb.emit(...)</code> 或 <code>bb.normalize(...)</code> 處理；<code>params</code> 是 <code>[graph_nodes, param_dict]</code>，不是單純的 dict。</p>
+<p><strong>可選輸入：</strong>ONNX 允許省略可選輸入，可以是尾端沒有給，或是在中間以空字串 <code>""</code> 佔位。兩種情況在 converter 裡都會是 <code>None</code>：組輸入時空字串會被換成 <code>None</code>，而 <code>inputs</code> 是 <code>onnx_input</code>，索引超出長度時也回傳 <code>None</code>，所以直接寫 <code>inputs[2]</code> 是安全的。未提供（<code>None</code>）和提供了內容為 0 的 tensor 是不同的，要分開處理。</p>
+
+<p><strong>版本選擇：</strong><code>get_converter</code> 會取「小於等於 opset 的最大 <code>_impl_vN</code>」，如果 opset 低於所有實作，就退回最小的版本。opset 預設取自模型，也可由呼叫端傳入的 <code>opset=</code> 覆蓋。<code>N</code> 通常是 ONNX spec 中該 op 的版本號（<code>since_version</code>）。語意相同的版本可以用別名，例如 <code>_impl_v11 = _impl_v1</code>（見 <code>Softmax</code>），或讓某個版本直接呼叫另一個版本。</p>
+
+<aside class="warn">⚠️ <strong>擴充 domain 的 op</strong>（例如 <code>com.microsoft</code>）不會依 domain 分流，因此版本選擇用的是 <code>ai.onnx</code> 的 opset，同名的擴充 op 與標準 op 也會共用同一個 converter。既有的擴充 op（<code>FastGelu</code>、<code>BiasGelu</code>、<code>MatMulInteger16</code>）都只實作 <code>_impl_v1</code>；只有單一版本時，不論 opset 為何都會選到它。同名的例子：<code>Gelu</code> 在同一個 class 裡以 <code>_impl_v1</code>（擴充版）和 <code>_impl_v20</code>（標準版）區分；<code>Attention</code> 的 converter 是擴充版的 <code>_impl_v1</code>，實測 <code>ai.onnx</code> opset 23 的標準 <code>Attention</code> 節點送進來，會因缺少 <code>num_heads</code> 屬性而拋出 <code>KeyError</code>。</aside>
+
+<p><strong>取得常數：</strong>需要靜態值（如 <code>output_shape</code>、<code>axes</code>、<code>pads</code>）時，用 <code>get_constant(var, params)</code>。它只會轉換「型別是 <code>relax.Var</code>、且名稱在參數表裡」的輸入，轉換時會順便把 <code>graph_nodes</code> 中的同名項目換成常數，其他情況原樣回傳。而 initializer 的處理依 <code>keep_params_in_input</code> 而不同：</p>
+<div class="table-wrap"><table>
+  <thead><tr><th>keep_params_in_input</th><th>initializer 的形式</th><th>get_constant 的作用</th></tr></thead>
+  <tbody>
+    <tr><td><code>False</code>（預設）</td><td>直接是 <code>relax.const</code></td><td>本來就是常數，不需轉換</td></tr>
+    <tr><td><code>True</code>（測試常用，也是正式支援的模式）</td><td><code>relax.Var</code>，登記在 <code>_params</code></td><td>把 Var 轉回 <code>relax.const</code></td></tr>
+  </tbody>
+</table></div>
+<p>設成 <code>keep_params_in_input=True</code> 時，權重會保留為函式的輸入變數，數值則放在函式的 <code>params</code> 屬性，之後可以用 <code>detach_params</code> 分離出來。因此 converter 拿到的 initializer 可能是常數。也可能是變數，兩種情況都要能處理。</p>
+<p>如果需要靜態值，但經過 <code>get_constant</code> 後仍然不是常數，就明確 <code>raise ValueError</code>。</p>
+
+<p><strong>多輸出與其他情況：</strong></p>
+<ul>
+  <li>多輸出：回傳 <code>relax.Tuple([...])</code>；<code>attr["tvm_custom"]["num_outputs"]</code> 是節點實際接出的輸出數，尾端被省略的可選輸出不計入，所以可能小於 spec 定義的輸出數。頂層節點的轉換會斷言 <code>len(outputs) &lt;= outputs_num</code>（<code>outputs</code> 是節點實際接出的輸出，<code>outputs_num</code> 是 converter 回傳的數量）：converter 回傳的數量可以多，但不能少於節點接出的輸出數，否則會出現 <code>Missing outputs during conversion</code>。<code>If</code> 分支內（<code>_convert_subgraph</code>）沒有這個斷言。</li>
+  <li>二元運算：繼承 <code>BinaryBase</code>，設定 <code>numpy_op</code> 與 <code>relax_op</code>，在 <code>_impl_vX</code> 呼叫 <code>cls.base_impl(...)</code> 即可（見 <code>Add</code>）。</li>
+  <li>不支援的功能：<code>raise ValueError</code> 或 <code>NotImplementedError</code>，不要靜默忽略。</li>
+</ul>
+
+<h3>Step 2：註冊到 _get_convert_map()</h3>
+<p>在 <code>_get_convert_map()</code> 裡加上一行，並依照既有分組（Binary、Unary、Sequence、Quantization 等）放置：</p>
+<pre><code>"MyOp": MyOp,</code></pre>
+<p>沒有這一行，converter 不會生效。</p>
+
+<h3>Step 3：視情況調整 _construct_nodes 的清單</h3>
+<p>多數 op 不需要動這一步，只有下列兩種情況要處理：</p>
+<ul>
+  <li><code>shape_compatible_ops</code>：op 要接受 <code>ShapeExpr</code> 輸入時才加，否則會拋出 <code>cannot handle ShapeExpr inputs</code>。</li>
+  <li><code>return_tuple_ops</code>：要把 converter 回傳的整個 tuple 當成節點的單一輸出時才加。目前名單是 Optional 與 Sequence 相關的 op；以 <code>SequenceConstruct</code> 為例，它回傳的 <code>relax.Tuple</code> 代表整個序列，必須整個存成一個輸出。不在名單內時，回傳的 tuple 會依 <code>outputs_num</code> 拆成多個輸出，一般的多輸出 op 就是這樣處理。</li>
+</ul>
+
+<aside class="warn">⚠️ <strong>限制：第二條分派路徑</strong><code>_convert_subgraph</code> 專門處理 <code>If</code> 分支，它沒有 ShapeExpr 檢查，也不看 <code>return_tuple_ops</code>，Tuple 的處理方式也不同。新 op 如果可能出現在 <code>If</code> 分支內，或回傳單一 tuple 型別的值，要另外確認兩條路徑的行為一致。另外，分支內的 initializer 一律是 <code>relax.const</code>，不受 <code>keep_params_in_input</code> 影響；而沒註冊的 op 會晚一點、用不同的錯誤訊息才暴露。</aside>
+
+<h3>Step 4：補測試</h3>
+<p>測試放在 <code>tests/python/relax/test_frontend_onnx.py</code>，依目的分成兩類。</p>
+
+<p><strong>數值正確性：</strong>簡單的 op 用 <code>verify_unary</code> 或 <code>verify_binary</code>；複雜的 op 手寫 graph 再呼叫 <code>check_correctness</code>。它用 onnxruntime 當參考實作，會先跑 <code>DecomposeOpsForInference</code> 與 <code>LegalizeOps</code>，再用 llvm 編譯執行；傳入 <code>check_dtypes=True</cdoe> 會額外比對 dtype。</p>
+
+<p><strong>IR 結構：</strong>直接呼叫 <code>from_onnx(model, keep_params_in_input=True)</code>，再與期望的 IR 比對。期望 IR 用 <code>@I.ir_module</code> 與 <code>@R.function</code> 撰寫，可參考 <code>test_maxunpool</code>：</p>
+<pre><code>tvm_model = from_onnx(model, keep_params_in_input=True)
+assert_structural_equal(tvm_model, Expected)</code></pre>
+
+<aside class="note">📖 <code>tests/python/relax/conftest.py</code> 會在測試執行 pass 的前後，自動檢查 IR 的格式是否正確（<code>Normalize</code>、<code>NormalizeGlobalVar</code>、<code>ResolveGlobals</code> 這三個 pass 除外）。<code>check_correctness</code> 會先跑 <code>DecomposeOpsForInference</code> 與 <code>LegalizeOps</code>，所以附帶這項檢查；只呼叫 <code>from_onnx</code> 再比對結構的測試沒有跑任何 pass，不會被檢查。建議新 op 同時寫一個數值測試。</aside>
+
+<p>覆蓋範圍建議包含：</p>
+<ul>
+  <li>預設屬性與非預設屬性</li>
+  <li>可選輸入未提供的情況（省略或以空字串佔位）</li>
+  <li>每個 <code>_impl_vN</code> 都用對應的 opset 測一次</li>
+  <li>錯誤路徑，用 <code>pytest.raises</code></li>
+  <li>動態 shape（若 op 支援）</li>
+</ul>
+
+<h3>Step 5：收尾</h3>
+<ul>
+  <li>先用 <code>pytest tests/python/relax/test_frontend_onnx.py -k &lt;op&gt;</code> 跑最小的相關測試。</li>
+  <li>commit 標籤依既有慣例，例如 <code>[Relax][ONNX]</code> 或 <code>[Relax][Frontend][ONNX]</code>，並對修改過的檔案跑 <code>pre-commit run --files &lt;changed-files&gt;</code>。</li>
+</ul>
+
+<h2 id="checklist">最小檢查清單</h2>
+<div class="table-wrap"><table>
+  <thead><tr><th>#</th><th>動作</th><th>位置</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>確認 Relax 現有的 op 能組出需要的行為</td><td>Relax 的 op 清單</td></tr>
+    <tr><td>2</td><td>寫 <code>class X(OnnxOpConverter)</code> 和 <code>_impl_vN</code></td><td><code>_get_convert_map</code> 之前</td></tr>
+    <tr><td>3</td><td>在 <code>_get_convert_map()</code> 加 <code>"X": X</code></td><td><code>_get_convert_map</code> 內</td></tr>
+    <tr><td>4</td><td>需要 ShapeExpr 或單一 tuple 輸出時改清單；<code>If</code> 分支內使用要另外確認</td><td><code>_construct_nodes</code> 的兩個清單、<code>_convert_subgraph</code></td></tr>
+    <tr><td>5</td><td>補數值測試或結構測試</td><td><code>tests/python/relax/test_frontend_onnx.py</code></td></tr>
+    <tr><td>6</td><td>跑 <code>pytest -k &lt;op&gt;</code> 與 pre-commit</td><td>-</td></tr>
+  </tbody>
+</table></div>
+
+<h2 id="conclusion">結語</h2>
+<aside class="tip">整個流程看起來是「寫 class、加註冊」兩件事，但真正容易出錯的是三個周邊細節：版本選擇不分 domain，一律用同一個 <code>ai.onnx</code> opset；initializer 可能是常數、也可能是變數，取靜態值要用 <code>get_constant</code>；<code>If</code> 分支內的節點走另一條分派路徑，新 op 若會用在分支內，要另外確認行為一致。把這幾點先想清楚，再照著清單做，大部分的 operator 都能一次到位。</aside>
+
+<footer>本文由作者撰寫初稿，並經 AI 輔助進行文字潤飾與技術內容查核。</footer>
+</article>
+</main>
+</body>
+</html>
